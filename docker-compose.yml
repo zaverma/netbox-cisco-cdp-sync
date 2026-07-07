@@ -1,0 +1,23 @@
+services:
+  cdp-netbox-sync:
+    build:
+      context: .
+    container_name: cdp-netbox-sync
+    env_file:
+      - .env
+
+    # Optional: custom DNS resolution for NetBox
+    # extra_hosts:
+    #   - "netbox-test.example.com:192.0.2.11"
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml"]
+    restart: always
+
+    # Optional: remote Syslog logging
+    # logging:
+    #   driver: syslog
+    #   options:
+    #     syslog-address: "udp://192.0.2.20:1514"
+    #     syslog-format: "rfc5424micro"
+    #     tag: "{{.Name}}"

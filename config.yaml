@@ -1,0 +1,26 @@
+schedule:
+  # Интервал между полными циклами синхронизации в часах.
+  # 24 = раз в сутки, 0 = выполнить один раз и завершиться.
+  interval_hours: 24
+
+scan:
+  # Можно указывать slug роли или точное имя роли из NetBox.
+  device_roles:
+    - switches
+
+  # Сколько устройств опрашивать одновременно.
+  max_concurrency: 10
+
+  # Параметры SNMP опроса.
+  snmp_port: 161
+  snmp_timeout: 3
+  snmp_retries: 1
+
+  # Необязательно. Если пусто, будут браться устройства любого статуса.
+  device_statuses:
+    - active
+
+cable:
+  # Для актуальных NetBox используйте active.
+  status: connected
+  label: auto-cdp
