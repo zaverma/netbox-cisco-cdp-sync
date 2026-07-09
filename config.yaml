@@ -24,3 +24,11 @@ cable:
   # Для актуальных NetBox используйте active.
   status: connected
   label: auto-cdp
+
+  # Если true, CDP считается источником правды:
+  # существующие кабели на найденных CDP-интерфейсах будут заменены актуальными.
+  overwrite_existing: true
+
+  # Если true, старые кабели с label выше будут удаляться,
+  # если после успешного SNMP-опроса они больше не подтверждаются CDP.
+  remove_stale: true

@@ -111,6 +111,16 @@ class SnmpSettings:
     priv_password: str
 
 
+@dataclass(frozen=True)
+class CableTarget:
+    local_device_name: str
+    local_interface_id: int
+    local_interface_name: str
+    remote_device_name: str
+    remote_interface_id: int
+    remote_interface_name: str
+
+
 class NetBoxClient:
     def __init__(self, base_url: str, token: str, verify_ssl: bool = True, timeout: int = 30):
         self.base_url = base_url.rstrip("/")
@@ -126,6 +136,7 @@ class NetBoxClient:
         self.session.verify = verify_ssl
         self._interfaces_cache: Dict[int, Dict[str, Any]] = {}
         self._device_interfaces_index: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        self._cables_cache: Dict[int, Dict[str, Any]] = {}
         self._cable_status_choices_cache: Optional[List[Dict[str, str]]] = None
 
     def _url(self, path: str) -> str:
@@ -178,6 +189,15 @@ class NetBoxClient:
 
     def get_interface(self, interface_id: int) -> Optional[Dict[str, Any]]:
         return self._interfaces_cache.get(interface_id)
+
+    def get_cable(self, cable_id: int) -> Dict[str, Any]:
+        if cable_id in self._cables_cache:
+            return self._cables_cache[cable_id]
+
+        response = self._request("GET", f"dcim/cables/{cable_id}/")
+        cable = response.json()
+        self._cache_cable(cable)
+        return cable
 
     def get_cable_status_choices(self) -> List[Dict[str, str]]:
         if self._cable_status_choices_cache is not None:
@@ -269,7 +289,9 @@ class NetBoxClient:
 
         try:
             response = self._request("POST", "dcim/cables/", json=payload)
-            return response.json()
+            cable = response.json()
+            self._cache_cable(cable)
+            return cable
         except SyncError as exc:
             if payload.get("status") and '"status"' in str(exc) and 'valid choice' in str(exc):
                 bad_status = payload.pop("status", None)
@@ -278,8 +300,73 @@ class NetBoxClient:
                     bad_status,
                 )
                 response = self._request("POST", "dcim/cables/", json=payload)
-                return response.json()
+                cable = response.json()
+                self._cache_cable(cable)
+                return cable
             raise
+
+    def update_cable(self, cable_id: int, status: Optional[str], label: str) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"label": label}
+        resolved_status = self.resolve_cable_status(status)
+        if resolved_status:
+            payload["status"] = resolved_status
+
+        try:
+            response = self._request("PATCH", f"dcim/cables/{cable_id}/", json=payload)
+            cable = response.json()
+            self._cache_cable(cable)
+            return cable
+        except SyncError as exc:
+            if payload.get("status") and '"status"' in str(exc) and 'valid choice' in str(exc):
+                bad_status = payload.pop("status", None)
+                LOG.warning(
+                    "NetBox rejected cable status '%s'; retrying cable update without explicit status",
+                    bad_status,
+                )
+                response = self._request("PATCH", f"dcim/cables/{cable_id}/", json=payload)
+                cable = response.json()
+                self._cache_cable(cable)
+                return cable
+            raise
+
+    def delete_cable(self, cable_id: int) -> bool:
+        response = self.session.delete(self._url(f"dcim/cables/{cable_id}/"), timeout=self.timeout)
+        if response.status_code == 404:
+            self._cables_cache.pop(cable_id, None)
+            self.mark_cable_deleted(cable_id)
+            LOG.warning("NetBox cable %s was already deleted", cable_id)
+            return False
+        if not response.ok:
+            body = response.text[:1000]
+            raise SyncError(f"NetBox DELETE dcim/cables/{cable_id}/ failed: HTTP {response.status_code}: {body}")
+
+        self._cables_cache.pop(cable_id, None)
+        self.mark_cable_deleted(cable_id)
+        return True
+
+    def mark_interfaces_cabled(self, interface_a_id: int, interface_b_id: int, cable: Dict[str, Any], label: str) -> None:
+        cable_id = cable.get("id")
+        if not cable_id:
+            return
+        brief_cable = {"id": cable_id, "label": cable.get("label", label)}
+        for interface_id in (interface_a_id, interface_b_id):
+            interface_obj = self._interfaces_cache.get(interface_id)
+            if interface_obj is not None:
+                interface_obj["cable"] = dict(brief_cable)
+
+    def mark_cable_deleted(self, cable_id: int) -> None:
+        for interface_obj in self._interfaces_cache.values():
+            if get_interface_cable_id(interface_obj) == cable_id:
+                interface_obj["cable"] = None
+
+    def _cache_cable(self, cable: Dict[str, Any]) -> None:
+        cable_id = cable.get("id")
+        if cable_id is None:
+            return
+        try:
+            self._cables_cache[int(cable_id)] = cable
+        except (TypeError, ValueError):
+            return
 
 
 class DeviceResolver:
@@ -308,14 +395,22 @@ class PairRegistry:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._pairs: set[Tuple[int, int]] = set()
+        self._interface_ids: set[int] = set()
 
-    async def reserve(self, a: int, b: int) -> bool:
+    async def reserve(self, a: int, b: int) -> str:
         key = tuple(sorted((a, b)))
         async with self._lock:
             if key in self._pairs:
-                return False
+                return "pair_seen"
+            if a in self._interface_ids or b in self._interface_ids:
+                return "interface_seen"
             self._pairs.add(key)
-            return True
+            self._interface_ids.add(a)
+            self._interface_ids.add(b)
+            return "reserved"
+
+    def pairs(self) -> set[Tuple[int, int]]:
+        return set(self._pairs)
 
 
 def setup_logging(level: str) -> None:
@@ -361,6 +456,15 @@ def env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def config_bool(config: Dict[str, Any], name: str, default: bool) -> bool:
+    value = config.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_required_env(name: str) -> str:
@@ -477,6 +581,81 @@ def interface_has_cable(interface_obj: Optional[Dict[str, Any]]) -> bool:
     if not interface_obj:
         return False
     return bool(interface_obj.get("cable"))
+
+
+def get_interface_cable_id(interface_obj: Optional[Dict[str, Any]]) -> Optional[int]:
+    if not interface_obj:
+        return None
+
+    cable_obj = interface_obj.get("cable")
+    if not cable_obj:
+        return None
+
+    if isinstance(cable_obj, dict):
+        raw_id = cable_obj.get("id")
+    else:
+        raw_id = cable_obj
+
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_cable_label(cable_obj: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(cable_obj, dict):
+        return ""
+    return str(cable_obj.get("label") or "").strip()
+
+
+def cable_pair_key(interface_a_id: int, interface_b_id: int) -> Tuple[int, int]:
+    return tuple(sorted((interface_a_id, interface_b_id)))
+
+
+def get_cable_interface_ids(cable: Dict[str, Any]) -> Optional[Tuple[int, int]]:
+    interface_ids: List[int] = []
+    for side in ("a_terminations", "b_terminations"):
+        terminations = cable.get(side) or []
+        if isinstance(terminations, dict):
+            terminations = [terminations]
+        if not isinstance(terminations, list):
+            continue
+
+        for termination in terminations:
+            if not isinstance(termination, dict):
+                continue
+
+            object_type = str(termination.get("object_type") or "").lower()
+            raw_id = termination.get("object_id")
+
+            nested_object = termination.get("object")
+            if raw_id is None and isinstance(nested_object, dict):
+                raw_id = nested_object.get("id")
+                nested_url = str(nested_object.get("url") or "").lower()
+                if not object_type and "/dcim/interfaces/" in nested_url:
+                    object_type = "dcim.interface"
+
+            if object_type and object_type != "dcim.interface":
+                continue
+
+            try:
+                interface_ids.append(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+
+    unique_ids = sorted(set(interface_ids))
+    if len(unique_ids) != 2:
+        return None
+    return cable_pair_key(unique_ids[0], unique_ids[1])
+
+
+def cable_has_label(netbox: NetBoxClient, cable_id: int, cable_ref: Optional[Dict[str, Any]], expected_label: str) -> bool:
+    ref_label = get_cable_label(cable_ref)
+    if ref_label:
+        return ref_label == expected_label
+
+    cable = netbox.get_cable(cable_id)
+    return get_cable_label(cable) == expected_label
 
 
 def device_role_matches(device: Dict[str, Any], expected_roles: set[str]) -> bool:
@@ -663,11 +842,261 @@ def cdp_table_map(base_oid: str, rows: List[Tuple[str, str]]) -> Dict[Tuple[int,
     return result
 
 
+def record_cable_delete_plan(cable_id: int, deleted_cable_ids: set[int], counters: Dict[str, int]) -> bool:
+    if cable_id in deleted_cable_ids:
+        return False
+    deleted_cable_ids.add(cable_id)
+    counters["would_delete"] += 1
+    return True
+
+
+def delete_existing_cable(
+    netbox: NetBoxClient,
+    cable_id: int,
+    deleted_cable_ids: set[int],
+    counters: Dict[str, int],
+) -> bool:
+    if cable_id in deleted_cable_ids:
+        return False
+
+    deleted = netbox.delete_cable(cable_id)
+    deleted_cable_ids.add(cable_id)
+    if deleted:
+        counters["cables_deleted"] += 1
+    return deleted
+
+
+async def reconcile_cable(
+    target: CableTarget,
+    local_iface: Dict[str, Any],
+    remote_iface: Dict[str, Any],
+    netbox: NetBoxClient,
+    operation_lock: asyncio.Lock,
+    cable_cfg: Dict[str, Any],
+    dry_run: bool,
+    counters: Dict[str, int],
+    deleted_cable_ids: set[int],
+) -> None:
+    cable_label = str(cable_cfg.get("label", "auto-cdp") or "")
+    status = cable_cfg.get("status", "connected")
+    overwrite_existing = config_bool(cable_cfg, "overwrite_existing", True)
+
+    async with operation_lock:
+        local_cable_id = get_interface_cable_id(local_iface)
+        remote_cable_id = get_interface_cable_id(remote_iface)
+        local_has_unknown_cable = interface_has_cable(local_iface) and local_cable_id is None
+        remote_has_unknown_cable = interface_has_cable(remote_iface) and remote_cable_id is None
+
+        if local_has_unknown_cable or remote_has_unknown_cable:
+            LOG.error(
+                "Cannot reconcile %s %s <-> %s %s: existing cable id is missing in NetBox interface payload",
+                target.local_device_name,
+                target.local_interface_name,
+                target.remote_device_name,
+                target.remote_interface_name,
+            )
+            counters["cable_id_missing"] += 1
+            return
+
+        if local_cable_id and remote_cable_id and local_cable_id == remote_cable_id:
+            if not overwrite_existing:
+                counters["already_cabled"] += 1
+                return
+
+            if dry_run:
+                LOG.info(
+                    "[DRY-RUN] Would refresh existing cable %s: %s %s <-> %s %s",
+                    local_cable_id,
+                    target.local_device_name,
+                    target.local_interface_name,
+                    target.remote_device_name,
+                    target.remote_interface_name,
+                )
+                counters["would_update"] += 1
+                return
+
+            try:
+                cable = netbox.update_cable(local_cable_id, status=status, label=cable_label)
+                netbox.mark_interfaces_cabled(
+                    target.local_interface_id,
+                    target.remote_interface_id,
+                    cable,
+                    cable_label,
+                )
+                counters["cables_updated"] += 1
+                LOG.info(
+                    "Refreshed cable %s: %s %s <-> %s %s",
+                    local_cable_id,
+                    target.local_device_name,
+                    target.local_interface_name,
+                    target.remote_device_name,
+                    target.remote_interface_name,
+                )
+            except Exception as exc:
+                LOG.error(
+                    "Failed to refresh cable %s for %s %s <-> %s %s: %s",
+                    local_cable_id,
+                    target.local_device_name,
+                    target.local_interface_name,
+                    target.remote_device_name,
+                    target.remote_interface_name,
+                    exc,
+                )
+                counters["update_errors"] += 1
+            return
+
+        existing_cable_ids = sorted({item for item in (local_cable_id, remote_cable_id) if item is not None})
+        if existing_cable_ids and not overwrite_existing:
+            LOG.info(
+                "Skipping %s %s <-> %s %s: an interface already has a cable and overwrite_existing is disabled",
+                target.local_device_name,
+                target.local_interface_name,
+                target.remote_device_name,
+                target.remote_interface_name,
+            )
+            counters["already_cabled"] += 1
+            return
+
+        if dry_run:
+            for cable_id in existing_cable_ids:
+                if record_cable_delete_plan(cable_id, deleted_cable_ids, counters):
+                    LOG.info(
+                        "[DRY-RUN] Would delete existing cable %s before rewiring %s %s <-> %s %s",
+                        cable_id,
+                        target.local_device_name,
+                        target.local_interface_name,
+                        target.remote_device_name,
+                        target.remote_interface_name,
+                    )
+
+            LOG.info(
+                "[DRY-RUN] Would create cable: %s %s <-> %s %s",
+                target.local_device_name,
+                target.local_interface_name,
+                target.remote_device_name,
+                target.remote_interface_name,
+            )
+            counters["would_create"] += 1
+            return
+
+        for cable_id in existing_cable_ids:
+            try:
+                deleted = delete_existing_cable(netbox, cable_id, deleted_cable_ids, counters)
+                if deleted:
+                    LOG.info(
+                        "Deleted existing cable %s before rewiring %s %s <-> %s %s",
+                        cable_id,
+                        target.local_device_name,
+                        target.local_interface_name,
+                        target.remote_device_name,
+                        target.remote_interface_name,
+                    )
+            except Exception as exc:
+                LOG.error(
+                    "Failed to delete existing cable %s before rewiring %s %s <-> %s %s: %s",
+                    cable_id,
+                    target.local_device_name,
+                    target.local_interface_name,
+                    target.remote_device_name,
+                    target.remote_interface_name,
+                    exc,
+                )
+                counters["delete_errors"] += 1
+                return
+
+        try:
+            cable = netbox.create_cable(
+                target.local_interface_id,
+                target.remote_interface_id,
+                status=status,
+                label=cable_label,
+            )
+            counters["cables_created"] += 1
+            netbox.mark_interfaces_cabled(
+                target.local_interface_id,
+                target.remote_interface_id,
+                cable,
+                cable_label,
+            )
+            LOG.info(
+                "Created cable: %s %s <-> %s %s",
+                target.local_device_name,
+                target.local_interface_name,
+                target.remote_device_name,
+                target.remote_interface_name,
+            )
+        except Exception as exc:
+            LOG.error(
+                "Failed to create cable %s %s <-> %s %s: %s",
+                target.local_device_name,
+                target.local_interface_name,
+                target.remote_device_name,
+                target.remote_interface_name,
+                exc,
+            )
+            counters["create_errors"] += 1
+
+
+def remove_stale_managed_cables(
+    netbox: NetBoxClient,
+    scanned_device_ids: set[int],
+    desired_pairs: set[Tuple[int, int]],
+    cable_cfg: Dict[str, Any],
+    dry_run: bool,
+    counters: Dict[str, int],
+    deleted_cable_ids: set[int],
+) -> None:
+    if not config_bool(cable_cfg, "remove_stale", True):
+        return
+
+    cable_label = str(cable_cfg.get("label", "auto-cdp") or "")
+    inspected_cable_ids: set[int] = set()
+
+    for device_id in sorted(scanned_device_ids):
+        interfaces = netbox.get_device_interfaces(device_id)
+        for interface_obj in interfaces.values():
+            cable_id = get_interface_cable_id(interface_obj)
+            if cable_id is None or cable_id in inspected_cable_ids or cable_id in deleted_cable_ids:
+                continue
+            inspected_cable_ids.add(cable_id)
+
+            try:
+                cable_ref = interface_obj.get("cable")
+                if not cable_has_label(netbox, cable_id, cable_ref, cable_label):
+                    continue
+
+                cable = netbox.get_cable(cable_id)
+                existing_pair = get_cable_interface_ids(cable)
+                if existing_pair is None:
+                    LOG.warning("Could not resolve interface pair for managed cable %s; leaving it unchanged", cable_id)
+                    counters["stale_cable_unknown"] += 1
+                    continue
+
+                if existing_pair in desired_pairs:
+                    continue
+
+                if dry_run:
+                    if record_cable_delete_plan(cable_id, deleted_cable_ids, counters):
+                        LOG.info("[DRY-RUN] Would delete stale managed cable %s", cable_id)
+                    continue
+
+                deleted = delete_existing_cable(netbox, cable_id, deleted_cable_ids, counters)
+                if deleted:
+                    counters["stale_cables_deleted"] += 1
+                    LOG.info("Deleted stale managed cable %s", cable_id)
+            except Exception as exc:
+                LOG.error("Failed to inspect or delete stale managed cable %s: %s", cable_id, exc)
+                counters["stale_delete_errors"] += 1
+
+
 async def process_device(
     device: Dict[str, Any],
     netbox: NetBoxClient,
     resolver: DeviceResolver,
     pair_registry: PairRegistry,
+    operation_lock: asyncio.Lock,
+    successful_scan_device_ids: set[int],
+    deleted_cable_ids: set[int],
     config: Dict[str, Any],
     usm_user: UsmUserData,
     dry_run: bool,
@@ -696,6 +1125,8 @@ async def process_device(
         LOG.error("SNMP query failed for %s (%s): %s", hostname, device_ip, exc)
         counters["snmp_errors"] += 1
         return
+
+    successful_scan_device_ids.add(int(device["id"]))
 
     if not neighbors:
         LOG.info("No CDP neighbors found on %s", hostname)
@@ -757,67 +1188,40 @@ async def process_device(
             counters["self_links_skipped"] += 1
             continue
 
-        if interface_has_cable(local_iface):
-            LOG.info(
-                "Skipping %s %s: interface already has a cable in NetBox",
-                hostname,
-                local_iface.get("name"),
-            )
-            counters["already_cabled"] += 1
-            continue
-
-        if interface_has_cable(remote_iface):
-            LOG.info(
-                "Skipping %s %s <-> %s %s: remote interface already has a cable in NetBox",
-                hostname,
-                local_iface.get("name"),
-                remote_device.get("name"),
-                remote_iface.get("name"),
-            )
-            counters["already_cabled"] += 1
-            continue
-
-        reserved = await pair_registry.reserve(local_iface_id, remote_iface_id)
-        if not reserved:
+        reservation = await pair_registry.reserve(local_iface_id, remote_iface_id)
+        if reservation == "pair_seen":
             counters["pair_already_seen"] += 1
             continue
-
-        cable_label = cable_cfg.get("label", "auto-cdp")
-        status = cable_cfg.get("status", "connected")
-
-        if dry_run:
-            LOG.info(
-                "[DRY-RUN] Would create cable: %s %s <-> %s %s",
+        if reservation == "interface_seen":
+            LOG.warning(
+                "Skipping %s %s <-> %s %s: one interface is already reserved for another CDP link in this cycle",
                 hostname,
                 local_iface.get("name"),
                 remote_device.get("name"),
                 remote_iface.get("name"),
             )
-            counters["would_create"] += 1
+            counters["interface_already_seen"] += 1
             continue
 
-        try:
-            netbox.create_cable(local_iface_id, remote_iface_id, status=status, label=cable_label)
-            counters["cables_created"] += 1
-            local_iface["cable"] = {"label": cable_label}
-            remote_iface["cable"] = {"label": cable_label}
-            LOG.info(
-                "Created cable: %s %s <-> %s %s",
-                hostname,
-                local_iface.get("name"),
-                remote_device.get("name"),
-                remote_iface.get("name"),
-            )
-        except Exception as exc:
-            LOG.error(
-                "Failed to create cable %s %s <-> %s %s: %s",
-                hostname,
-                local_iface.get("name"),
-                remote_device.get("name"),
-                remote_iface.get("name"),
-                exc,
-            )
-            counters["create_errors"] += 1
+        target = CableTarget(
+            local_device_name=str(hostname),
+            local_interface_id=local_iface_id,
+            local_interface_name=str(local_iface.get("name") or neighbor.local_interface_name),
+            remote_device_name=str(remote_device.get("name") or neighbor.remote_device_id),
+            remote_interface_id=remote_iface_id,
+            remote_interface_name=str(remote_iface.get("name") or neighbor.remote_port_name),
+        )
+        await reconcile_cable(
+            target=target,
+            local_iface=local_iface,
+            remote_iface=remote_iface,
+            netbox=netbox,
+            operation_lock=operation_lock,
+            cable_cfg=cable_cfg,
+            dry_run=dry_run,
+            counters=counters,
+            deleted_cable_ids=deleted_cable_ids,
+        )
 
 
 async def run(config: Dict[str, Any], dry_run: bool) -> int:
@@ -861,20 +1265,34 @@ async def run(config: Dict[str, Any], dry_run: bool) -> int:
     max_concurrency = int(scan_cfg.get("max_concurrency", 10))
     semaphore = asyncio.Semaphore(max_concurrency)
     pair_registry = PairRegistry()
+    operation_lock = asyncio.Lock()
+    successful_scan_device_ids: set[int] = set()
+    deleted_cable_ids: set[int] = set()
 
     counters = {
         "neighbors_seen": 0,
         "cables_created": 0,
+        "cables_updated": 0,
+        "cables_deleted": 0,
+        "stale_cables_deleted": 0,
         "would_create": 0,
+        "would_update": 0,
+        "would_delete": 0,
         "already_cabled": 0,
         "pair_already_seen": 0,
+        "interface_already_seen": 0,
         "neighbor_not_found": 0,
         "local_interface_not_found": 0,
         "remote_interface_not_found": 0,
         "devices_without_neighbors": 0,
         "skipped_no_primary_ip": 0,
         "self_links_skipped": 0,
+        "cable_id_missing": 0,
+        "stale_cable_unknown": 0,
         "create_errors": 0,
+        "update_errors": 0,
+        "delete_errors": 0,
+        "stale_delete_errors": 0,
         "snmp_errors": 0,
     }
 
@@ -887,6 +1305,9 @@ async def run(config: Dict[str, Any], dry_run: bool) -> int:
                 netbox=netbox,
                 resolver=resolver,
                 pair_registry=pair_registry,
+                operation_lock=operation_lock,
+                successful_scan_device_ids=successful_scan_device_ids,
+                deleted_cable_ids=deleted_cable_ids,
                 config=config,
                 usm_user=usm_user,
                 dry_run=dry_run,
@@ -895,12 +1316,33 @@ async def run(config: Dict[str, Any], dry_run: bool) -> int:
 
     await asyncio.gather(*(guarded(device) for device in targets))
 
+    remove_stale_managed_cables(
+        netbox=netbox,
+        scanned_device_ids=successful_scan_device_ids,
+        desired_pairs=pair_registry.pairs(),
+        cable_cfg=config.get("cable", {}),
+        dry_run=dry_run,
+        counters=counters,
+        deleted_cable_ids=deleted_cable_ids,
+    )
+
     LOG.info("Summary: %s", ", ".join(f"{key}={value}" for key, value in sorted(counters.items())))
-    return 0 if counters["create_errors"] == 0 and counters["snmp_errors"] == 0 else 1
+    has_errors = any(
+        counters[key] > 0
+        for key in (
+            "create_errors",
+            "update_errors",
+            "delete_errors",
+            "stale_delete_errors",
+            "snmp_errors",
+            "cable_id_missing",
+        )
+    )
+    return 0 if not has_errors else 1
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Discover CDP neighbors via SNMPv3 and create NetBox cables")
+    parser = argparse.ArgumentParser(description="Discover CDP neighbors via SNMPv3 and sync NetBox cables")
     parser.add_argument("--config", default=os.getenv("CONFIG_FILE", "/app/config.yaml"), help="Path to YAML config")
     parser.add_argument("--dry-run", action="store_true", help="Do not create cables, only log actions")
     return parser.parse_args(argv)
