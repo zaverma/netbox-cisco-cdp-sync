@@ -8,9 +8,11 @@ services:
 
     # Optional: custom DNS resolution for NetBox
     # extra_hosts:
-    #   - "netbox-test.example.com:192.0.2.11"
+    #   - "netbox.example.com:192.0.2.10"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
+      # Optional: custom CA certificate
+      # - /etc/ssl/certs/root_ca.crt:/etc/ssl/certs/root_ca.crt:ro
     command: ["--config", "/app/config.yaml"]
     restart: always
 
