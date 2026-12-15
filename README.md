@@ -1,47 +1,49 @@
 # NetBox CDP Sync
 
-Утилита для автоматической синхронизации кабелей в NetBox на основе CDP-соседей, найденных на сетевых устройствах через SNMPv3.
+**English** | [Українська](README.uk.md)
 
-Скрипт опрашивает устройства из NetBox, читает CDP-таблицы, сопоставляет локальные и удалённые интерфейсы с объектами NetBox и приводит кабели в NetBox к актуальному состоянию. Если CDP показывает новую связь, существующий кабель на этих интерфейсах может быть заменён. Устаревшие автоматически созданные кабели удаляются по управляемой метке.
+NetBox CDP Sync keeps cable records in NetBox up to date using Cisco Discovery Protocol (CDP) neighbor data. It polls network devices over SNMPv3, matches both ends of each link to interfaces in NetBox, and creates or updates the corresponding cable records.
 
-## Возможности
+> [!WARNING]
+> The default configuration allows the script to replace manually created cables and delete stale cables labeled `auto-cdp`. Run with `--dry-run` and review the proposed changes before applying them.
 
-- Получение списка устройств из NetBox API.
-- Фильтрация устройств по роли и статусу.
-- Опрос CDP через SNMPv3.
-- Сопоставление интерфейсов с учётом популярных сокращений Cisco: `Gi`, `Te`, `Po`, `Hu`, `Twe` и других.
-- Создание и обновление кабелей в NetBox по актуальной CDP-информации.
-- Перезапись существующих кабелей на интерфейсах, найденных через CDP.
-- Удаление устаревших managed-кабелей с заданной меткой, если CDP больше не подтверждает связь.
-- Режим `--dry-run` для проверки без изменений в NetBox.
-- Однократный запуск или периодическая синхронизация по расписанию.
-- Запуск локально или в Docker Compose.
+## Features
 
-## Требования
+- Select devices from the NetBox API by role and status.
+- Poll multiple devices concurrently over SNMPv3.
+- Match common Cisco interface abbreviations such as `Gi`, `Te`, `Po`, `Hu`, and `Twe` to their full names.
+- Create missing cables, update existing ones, and replace connections when a neighbor moves to another port.
+- Remove cables with a specific label when CDP no longer reports the link.
+- Preview all changes with `--dry-run`.
+- Run once or on a schedule, locally or with Docker Compose.
 
-- NetBox с доступным API.
-- API-токен NetBox с правами на чтение устройств/интерфейсов и создание кабелей.
-- Устройства в NetBox должны иметь `primary_ip`.
-- CDP должен быть включён на опрашиваемых устройствах.
-- SNMPv3-доступ от хоста или контейнера до сетевых устройств.
-- Python 3.12+ для локального запуска.
+## Requirements
 
-> Важно: CDP `Device ID` должен совпадать с именем устройства в NetBox. Сравнение выполняется без учёта регистра и завершающей точки.
+- Access to the NetBox API and a token that can read devices and interfaces. With the default settings, the token also needs permission to view, add, change, and delete cables.
+- A primary IP address in NetBox for each device you want to poll.
+- CDP enabled on those devices and SNMPv3 access from the host or container.
+- Python 3.12+ for local runs, or Docker with Docker Compose.
 
-## Быстрый старт через Docker Compose
+The CDP `Device ID` must match the device name in NetBox. Matching ignores case and trailing dots. A short hostname such as `sw01` and a fully qualified name such as `sw01.example.com` are distinct.
 
-1. Создайте `.env` из примера:
+## Quick start with Docker Compose
+
+### 1. Configure the environment
+
+Create `.env` from [the example](.env.example) if you don't already have one.
 
 ```bash
 cp .env.example .env
 ```
 
-2. Заполните `.env`:
+Edit `.env` to set the NetBox URL, API token, and SNMPv3 credentials.
 
 ```env
 NETBOX_URL=https://netbox.example.com
 NETBOX_TOKEN=put_your_netbox_token_here
 NETBOX_VERIFY_SSL=true
+# Optional: custom CA certificate
+# REQUESTS_CA_BUNDLE=/etc/ssl/certs/root_ca.crt
 NETBOX_TIMEOUT=30
 
 SNMPV3_USERNAME=snmpuser
@@ -54,30 +56,39 @@ SNMPV3_PRIV_PASSWORD=change_me
 LOG_LEVEL=INFO
 ```
 
-3. Настройте `config.yaml`.
+Custom DNS resolution, custom CA certificates, and remote Syslog logging are optional and disabled by default in [docker-compose.yml](docker-compose.yml). Uncomment the relevant settings and replace the example values with your own. To use a custom CA certificate, uncomment both the certificate mount in `docker-compose.yml` and `REQUESTS_CA_BUNDLE` in `.env`. TLS certificate verification is enabled by default.
 
-4. Проверьте запуск без создания кабелей:
+### 2. Preview the changes
+
+Set the device roles, statuses, and cable options in [config.yaml](config.yaml). For a single preview, set `schedule.interval_hours` to `0`. The schedule also applies to `--dry-run`.
 
 ```bash
 docker compose run --rm cdp-netbox-sync --config /app/config.yaml --dry-run
 ```
 
-5. Запустите сервис:
+Check the proposed changes in the log and the `would_create`, `would_update`, and `would_delete` counters in the `Summary` line.
+
+### 3. Start the service
+
+Set `schedule.interval_hours` to the desired interval before starting the service. The supplied configuration uses `24` hours.
 
 ```bash
 docker compose up -d --build
 ```
 
-Файл `docker-compose.yml` содержит пример `extra_hosts` и syslog-логирования. Перед использованием в другой среде проверьте эти параметры и замените их на свои.
+## Run locally
 
-## Локальный запуск
+Create a virtual environment and install the dependencies.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+```
 
-cp .env.example .env
+Prepare `.env` and `config.yaml` as described above. If you use `REQUESTS_CA_BUNDLE`, set it to the certificate path on the local host. Load the variables into your shell and preview the changes.
+
+```bash
 set -a
 source .env
 set +a
@@ -85,15 +96,15 @@ set +a
 python cdp_netbox_sync.py --config config.yaml --dry-run
 ```
 
-Запуск с реальным созданием кабелей:
+After reviewing the preview, run the script without `--dry-run` to apply the changes.
 
 ```bash
 python cdp_netbox_sync.py --config config.yaml
 ```
 
-## Конфигурация
+## Configuration
 
-Основные параметры находятся в `config.yaml`.
+The repository includes the following settings in [config.yaml](config.yaml).
 
 ```yaml
 schedule:
@@ -118,91 +129,85 @@ cable:
 
 ### `schedule`
 
-- `interval_hours: 24` - выполнять полный цикл раз в 24 часа.
-- `interval_hours: 0` - выполнить один цикл и завершиться.
-- Если `schedule.interval_hours` пустой или отсутствует, скрипт тоже выполнит один цикл.
-
-При периодическом запуске конфиг перечитывается перед каждым циклом.
+The first cycle starts immediately. With `interval_hours: 24`, the script waits 24 hours after each cycle and reloads the configuration before the next one. Set `interval_hours` to `0`, leave it empty, or omit it to run once and exit.
 
 ### `scan`
 
-- `device_roles` - список ролей устройств из NetBox. Можно указывать slug или точное имя роли.
-- `device_statuses` - список статусов устройств из NetBox. Если список пустой, будут опрашиваться устройства с любым статусом.
-- `max_concurrency` - сколько устройств опрашивать параллельно.
-- `snmp_port` - UDP-порт SNMP.
-- `snmp_timeout` - таймаут SNMP-запросов в секундах.
-- `snmp_retries` - количество повторных попыток SNMP.
+| Setting | Description |
+| --- | --- |
+| `device_roles` | At least one NetBox role slug or exact role name. Matching ignores case. |
+| `device_statuses` | NetBox status values to include. Use `[]` to include all statuses. |
+| `max_concurrency` | Maximum number of devices to poll at the same time. |
+| `snmp_port` | UDP port for SNMP requests. |
+| `snmp_timeout` | SNMP request timeout in seconds. |
+| `snmp_retries` | Number of retries for an SNMP request. |
 
 ### `cable`
 
-- `status` - статус создаваемого кабеля. Для актуальных версий NetBox обычно подходит `active`; значение `connected` также поддерживается и будет сопоставлено с доступным статусом NetBox, если API вернёт список вариантов.
-- `label` - метка создаваемых кабелей.
-- `overwrite_existing` - если `true`, CDP считается источником правды: существующие кабели на найденных CDP-интерфейсах будут удалены и заменены актуальной связью.
-- `remove_stale` - если `true`, старые кабели с меткой из `label` будут удаляться, когда после успешного SNMP-опроса они больше не подтверждаются CDP.
+| Setting | Description |
+| --- | --- |
+| `status` | Status to use when creating or updating a cable. If the API lists `active` instead of `connected`, the script can map `connected` to `active`. |
+| `label` | Label to apply to cables. The script also uses this label to identify cables eligible for cleanup. |
+| `overwrite_existing` | When `true`, update the status and label of matching cables and replace conflicting cables regardless of their label. |
+| `remove_stale` | When `true`, delete cables with the configured label on successfully polled devices if their interface pair is missing from the links matched during this cycle. |
 
-> Осторожно: при `overwrite_existing: true` скрипт может заменить вручную созданный кабель, если этот кабель висит на интерфейсе, для которого CDP нашёл другую актуальную связь. Если нужно только добавлять новые связи без перезаписи, установите `overwrite_existing: false`.
+Both switches default to `true` and operate independently. To create missing cables only, set both to `false`.
 
-## Переменные окружения
+> [!IMPORTANT]
+> A successful SNMP poll can return no usable CDP neighbors. With `remove_stale` enabled, this can lead to deletions even if the device responded. Check the neighbor and interface matches in the dry run.
 
-| Переменная | Обязательная | Значение по умолчанию | Описание |
+## Environment variables
+
+| Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `NETBOX_URL` | да | - | URL NetBox без `/api` в конце. |
-| `NETBOX_TOKEN` | да | - | API-токен NetBox. |
-| `NETBOX_VERIFY_SSL` | нет | `true` | Проверять SSL-сертификат NetBox. |
-| `NETBOX_TIMEOUT` | нет | `30` | Таймаут HTTP-запросов к NetBox. |
-| `SNMPV3_USERNAME` | да | - | SNMPv3 username. |
-| `SNMPV3_SECURITY_LEVEL` | нет | `authPriv` | `noAuthNoPriv`, `authNoPriv` или `authPriv`. |
-| `SNMPV3_AUTH_PROTOCOL` | нет | `SHA` | `NONE`, `MD5`, `SHA` или `SHA1`. |
-| `SNMPV3_AUTH_PASSWORD` | зависит от режима | - | Обязателен для `authNoPriv` и `authPriv`. |
-| `SNMPV3_PRIV_PROTOCOL` | нет | `AES128` | `NONE`, `DES`, `3DES`, `AES`, `AES128`, `AES192` или `AES256`. |
-| `SNMPV3_PRIV_PASSWORD` | зависит от режима | - | Обязателен для `authPriv`. |
-| `LOG_LEVEL` | нет | `INFO` | Уровень логирования Python. |
-| `CONFIG_FILE` | нет | `/app/config.yaml` | Путь к конфигу, если не передан `--config`. |
+| `NETBOX_URL` | Yes | - | Base URL of NetBox without a trailing `/api`. |
+| `NETBOX_TOKEN` | Yes | - | NetBox API token. |
+| `NETBOX_VERIFY_SSL` | No | `true` | Verify the NetBox server's TLS certificate. |
+| `REQUESTS_CA_BUNDLE` | No | - | Path to a custom CA certificate bundle for Requests. |
+| `NETBOX_TIMEOUT` | No | `30` | HTTP request timeout in seconds. |
+| `SNMPV3_USERNAME` | Yes | - | SNMPv3 username. |
+| `SNMPV3_SECURITY_LEVEL` | No | `authPriv` | `noAuthNoPriv`, `authNoPriv`, or `authPriv`. |
+| `SNMPV3_AUTH_PROTOCOL` | No | `SHA` | `NONE`, `MD5`, `SHA`, or `SHA1`. |
+| `SNMPV3_AUTH_PASSWORD` | Depends on mode | - | Required for `authNoPriv` and `authPriv`. |
+| `SNMPV3_PRIV_PROTOCOL` | No | `AES128` | `NONE`, `DES`, `3DES`, `AES`, `AES128`, `AES192`, or `AES256`. |
+| `SNMPV3_PRIV_PASSWORD` | Depends on mode | - | Required for `authPriv`. |
+| `LOG_LEVEL` | No | `INFO` | Python logging level. |
+| `CONFIG_FILE` | No | `/app/config.yaml` | Path to the YAML file when `--config` is omitted. |
 
-## Как работает синхронизация
+## How synchronization works
 
-1. Скрипт загружает все устройства из NetBox.
-2. Выбирает устройства с ролями из `scan.device_roles` и статусами из `scan.device_statuses`.
-3. Для каждого выбранного устройства берёт `primary_ip`.
-4. Через SNMPv3 читает таблицы интерфейсов и CDP.
-5. Находит локальный интерфейс в NetBox.
-6. Находит соседнее устройство по CDP `Device ID`.
-7. Находит удалённый интерфейс по CDP port ID.
-8. Если связь уже существует между этими интерфейсами, обновляет её `status` и `label`.
-9. Если один из интерфейсов подключён к другому кабелю и `overwrite_existing: true`, удаляет старый кабель и создаёт актуальный.
-10. После успешных опросов удаляет устаревшие кабели с управляемой меткой, если они больше не присутствуют в CDP.
+1. The script loads all devices from NetBox. It applies the role and status filters to select devices to poll. Any device in the full list can match a neighbor.
+2. It uses each selected device's primary IP address to read the interface and CDP tables over SNMPv3.
+3. For each neighbor, it looks up the local interface, matches the CDP `Device ID` to a NetBox device, and locates the remote interface by its CDP `Port ID`.
+4. If both interfaces are free, the script creates a cable with the configured status and label.
+5. With `overwrite_existing` enabled, the script updates the status and label if the two interfaces already share a cable. If either interface connects elsewhere, the script deletes the conflicting cables before creating the new one.
+6. After polling finishes, the script checks successfully polled devices for stale cables if `remove_stale` is enabled.
 
-Скрипт пропускает связь, если:
+### When the script skips a link
 
-- у устройства нет `primary_ip`;
-- SNMP-опрос завершился ошибкой;
-- локальный или удалённый интерфейс не найден в NetBox;
-- соседнее устройство не найдено в NetBox;
-- один из интерфейсов уже имеет кабель, а `overwrite_existing` отключён;
-- такая пара интерфейсов уже была обработана в текущем цикле.
-- один из интерфейсов уже зарезервирован для другой CDP-связи в текущем цикле.
+- The device has no primary IP address or the SNMP poll failed.
+- The neighbor or either interface is missing from NetBox.
+- Both ends resolve to the same interface.
+- An interface already has a cable and `overwrite_existing` is disabled.
+- The script has already processed the pair or reserved either interface for another link in this cycle.
 
-## CLI
+## Command-line options
 
 ```bash
 python cdp_netbox_sync.py --config config.yaml
 ```
 
-Параметры:
+- `--config` specifies the path to the YAML configuration file.
+- `--dry-run` logs proposed creations, updates, and deletions without changing NetBox.
 
-- `--config` - путь к YAML-конфигу.
-- `--dry-run` - только вывести действия в лог, не создавать кабели.
+## Before the first production run
 
-## Проверка перед продакшеном
+1. Verify the primary IP addresses in NetBox.
+2. Confirm that the role and status filters select the intended devices.
+3. Run with `--dry-run` and review the proposed changes, especially deletions.
+4. Check the `Summary` counters for SNMP errors and unmatched neighbors or interfaces.
+5. Once the results match your network, run without `--dry-run`.
 
-Перед первым реальным запуском рекомендуется:
+## Security
 
-1. Проверить, что устройства в NetBox имеют корректные `primary_ip`.
-2. Убедиться, что роли и статусы в `config.yaml` выбирают только нужные устройства.
-3. Запустить `--dry-run`.
-4. Посмотреть счётчики в итоговой строке `Summary`.
-5. После успешной проверки запустить без `--dry-run`.
-
-## Безопасность
-
-Не коммитьте `.env`: файл содержит токены и SNMP-пароли. В репозитории должен оставаться только `.env.example`.
+Keep `.env` out of version control. It contains the NetBox token and SNMP passwords. Commit only the template, `.env.example`, with placeholder values.
